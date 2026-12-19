@@ -12,6 +12,7 @@ import json
 import os
 import re
 import unicodedata
+import urllib.parse
 from pathlib import Path
 
 try:
@@ -187,6 +188,18 @@ def _normalise_remote(cfg: dict) -> None:
             _flag(cfg, f"{key}: clamped to {low}..{high}", error=False)
 
 
+def _normalise_urls(cfg: dict) -> None:
+    """The two reactor endpoints are fetched by the collector: only http(s) URLs are kept (never ``file:`` or ``ftp:``)."""
+    for key in ("prometheus_url", "model_endpoint"):
+        try:
+            usable = not cfg[key] or urllib.parse.urlsplit(cfg[key]).scheme in ("http", "https")
+        except ValueError:
+            usable = False
+        if not usable:
+            cfg[key] = ""
+            _flag(cfg, f"{key}: expected an http:// or https:// URL")
+
+
 def _normalise(cfg: dict) -> None:
     """A malformed key cannot invalidate its readable siblings or the whole page."""
     cfg["warnings"] = []
@@ -203,6 +216,7 @@ def _normalise(cfg: dict) -> None:
         message = "appearance: expected auto, dark or light"
         cfg["warnings"].append(message)
         cfg.setdefault("config_error", message)
+    _normalise_urls(cfg)
     _normalise_remote(cfg)
 
 

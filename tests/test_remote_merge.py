@@ -1,6 +1,6 @@
 """R5-02: remote bots, cards and boards in the collected snapshot: keys, roster matching, recruits, no prompt input.
 
-Sources are ``file:`` documents (no process) or ``subprocess.run`` replaced by ``FakeSsh``.
+Sources are ``file:`` documents (no process) or ``remote.bounded_run`` replaced by ``FakeSsh``.
 """
 import json
 import sqlite3
@@ -236,7 +236,7 @@ def test_document_warnings_are_prefixed_clipped_and_limited(fleet, monkeypatch):
 # ---------------------------------------------------------------- sources in the snapshot
 def test_no_sources_no_process_and_empty_sections(fleet, monkeypatch):
     fake = FakeSsh()
-    monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(remote, "bounded_run", fake)
     snapshot = collect(fleet, monkeypatch)
     assert fake.calls == [] and snapshot["remoteSources"] == snapshot["remoteBlockers"] == snapshot["remoteBoards"] == []
     assert set(by_id(snapshot)) == {"default", "ops-bot", "remote-bot"}
@@ -244,16 +244,16 @@ def test_no_sources_no_process_and_empty_sections(fleet, monkeypatch):
 
 def test_the_collector_uses_the_configured_timeout_and_one_call_per_ssh_source(fleet, monkeypatch):
     fake = FakeSsh({"atlas": raw(document()), "ops@harbor": raw(document("harbor", bots=[bot(id="h")]))})
-    monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(remote, "bounded_run", fake)
     snapshot = collect(fleet, monkeypatch, "ssh:atlas", "ssh:ops@harbor", remote_timeout_s=11)
-    assert sorted((argv[-2], kwargs["timeout"], kwargs["shell"]) for argv, kwargs in fake.calls) == [
-        ("atlas", 11, False), ("ops@harbor", 11, False)]
+    assert sorted((argv[-2], kwargs["timeout"], kwargs["limit"]) for argv, kwargs in fake.calls) == [
+        ("atlas", 11, 1 << 20), ("ops@harbor", 11, 1 << 20)]
     assert [s["text"][:4] for s in snapshot["remoteSources"]] == ["ok ·", "ok ·"] and "harbor/h" in by_id(snapshot)
 
 
 def test_a_hostile_destination_in_the_settings_never_reaches_subprocess(fleet, monkeypatch):
     fake = FakeSsh({"atlas": raw(document())})
-    monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(remote, "bounded_run", fake)
     hostile = ["ssh:-oProxyCommand=sample", "ssh:a b", "ssh:a;b", "ssh:a$(sample)", "ssh:a\nb"]
     snapshot = collect(fleet, monkeypatch, "ssh:atlas", *hostile)
     assert fake.destinations == ["atlas"]
@@ -263,7 +263,7 @@ def test_a_hostile_destination_in_the_settings_never_reaches_subprocess(fleet, m
 
 def test_a_failed_source_shows_in_the_footer_and_keeps_the_last_good_document(fleet, monkeypatch):
     fake = FakeSsh({"atlas": raw(document(bots=[bot(id="kept")]))})
-    monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(remote, "bounded_run", fake)
     module = collector(fleet, monkeypatch, remote_sources=["ssh:atlas"])
     assert "atlas/kept" in by_id(module.collect())
     fake.outcomes["atlas"] = subprocess.TimeoutExpired(["ssh"], 8)
@@ -274,7 +274,7 @@ def test_a_failed_source_shows_in_the_footer_and_keeps_the_last_good_document(fl
 
 def test_a_source_that_never_answered_is_listed_without_bots(fleet, monkeypatch):
     fake = FakeSsh({"atlas": subprocess.TimeoutExpired(["ssh"], 8), "harbor": b"{}"})
-    monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(remote, "bounded_run", fake)
     snapshot = collect(fleet, monkeypatch, "ssh:atlas", "ssh:harbor")
     assert [(s["name"], s["text"]) for s in snapshot["remoteSources"]] == [
         ("atlas", "unreachable (timeout)"), ("harbor", "invalid (schema: unsupported)")]
@@ -296,7 +296,7 @@ def test_the_remote_step_can_never_break_the_local_snapshot(fleet, monkeypatch):
 
 def test_nothing_of_a_failed_run_reaches_the_snapshot(fleet, monkeypatch):
     fake = FakeSsh({"atlas": subprocess.CompletedProcess(["ssh"], 255, stdout=b"", stderr=b"Could not resolve hostname secret-host")})
-    monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(remote, "bounded_run", fake)
     assert "secret-host" not in json.dumps(collect(fleet, monkeypatch, "ssh:atlas"))
 
 

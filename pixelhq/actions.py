@@ -3,7 +3,8 @@
 Writes ONLY through the official CLI (`hermes kanban --board … comment|unblock|archive`), never into the
 database. Which actions a card allows depends on its category (enforced here, not just in the UI).
 `archive --rm` (permanent delete) is deliberately not available. Every action is appended to
-var/actions.jsonl (audit log, git-ignored).
+var/actions.jsonl (audit log, git-ignored). The log holds comment texts and the workspace copies may hold
+anything a card worked on, so ``var/`` and the copies are kept for this user only (0700, the log 0600).
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from pathlib import Path
 
 from . import config as cfgmod
 from . import dbutil
+from .common import mask_paths
 
 HERE = Path(__file__).resolve().parent
 
@@ -57,10 +59,21 @@ def _status(board: str, tid: str, warnings: list[str] | None = None, cfg: dict |
         return None
 
 
+def _private_dir(path: Path) -> None:
+    """Create ``path`` for this user only. An existing real directory is tightened as well; a link is left as it is."""
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        if not path.is_symlink():
+            os.chmod(path, 0o700)
+    except OSError:
+        pass  # a file system without modes: the directory still exists
+
+
 def _backup_workspace(board: str, tid: str, cfg: dict | None = None) -> str | None:
     cfg = cfgmod.load() if cfg is None else cfg
     ws = Path(cfg["hermes_home"]) / "kanban" / "boards" / board / "workspaces" / tid
     if ws.is_dir() and any(ws.iterdir()):
+        _private_dir(WS_BACKUP)
         dst = WS_BACKUP / board / f"{tid}-{dt.datetime.now():%Y%m%d-%H%M%S}"
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(ws, dst, symlinks=True)
@@ -69,8 +82,11 @@ def _backup_workspace(board: str, tid: str, cfg: dict | None = None) -> str | No
 
 
 def _log(entry: dict) -> None:
-    LOG.parent.mkdir(parents=True, exist_ok=True)
-    with LOG.open("a", encoding="utf-8") as fh:
+    _private_dir(LOG.parent)
+    fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)  # a log written by an older version was created with the default mode
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
@@ -83,9 +99,9 @@ def run(body: dict) -> dict:
     tid = str(body.get("id") or "")
     action = str(body.get("action") or "")
     text = str(body.get("text") or "").strip()
-    if not BOARD_RE.match(board) or not (boards / board / "kanban.db").exists():
+    if not BOARD_RE.fullmatch(board) or not (boards / board / "kanban.db").exists():
         return {"ok": False, "error": "unknown board"}
-    if not ID_RE.match(tid):
+    if not ID_RE.fullmatch(tid):  # fullmatch: "$" alone would accept a trailing line break
         return {"ok": False, "error": "invalid card id"}
     if action not in LABEL:
         return {"ok": False, "error": "unknown action"}
@@ -127,6 +143,7 @@ def run(body: dict) -> dict:
         rc = proc.returncode
     except Exception as exc:  # timeout etc.
         out, rc = f"{type(exc).__name__}: {exc}", -1
+    out = mask_paths(out)  # CLI and OS diagnostics may name private paths: the page gets them masked
     after = _status(board, tid, warnings, cfg)
     ok = rc == 0 and not warnings and (action == "comment" or after != "blocked")
     entry = {"ts": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "board": board, "id": tid,

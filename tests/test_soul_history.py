@@ -481,3 +481,47 @@ def test_messages_never_contain_paths_or_request_values(cfg, tmp_path):
         messages.append(caught.value.message)
     assert len(messages) == 3
     assert not [m for m in messages if "secret" in m or str(tmp_path) in m or "/" in m]
+
+
+# ---------------------------------------------------------------- bounded growth
+
+def test_a_local_save_for_a_bot_that_is_not_a_profile_is_404_and_creates_nothing(cfg):
+    asked = []
+
+    def known():
+        asked.append(1)
+        return {"ops-bot"}
+    assert "not a profile" in refused(lambda: sh.save(body(bot="stranger"), cfg, at(0), known=known), 404)
+    assert not (Path(cfg["hermes_home"]) / "plugin-data").exists()
+    assert sh.save(body(bot="Ops-Bot"), cfg, at(0), known=known)["ok"] is True  # compared after lower-casing
+    assert asked == [1, 1]
+
+
+def test_the_profile_list_is_not_read_for_an_invalid_request_or_another_source(cfg):
+    def known():
+        raise AssertionError("not needed")
+    refused(lambda: sh.save(body(bot="../escape"), cfg, at(0), known=known))
+    assert sh.save(body(bot="remote-bot", source="conn-1"), cfg, at(0), known=known)["ok"] is True
+
+
+def test_the_number_of_sources_is_capped_and_local_always_fits(cfg, monkeypatch):
+    monkeypatch.setattr(sh, "MAX_SOURCES", 3)
+    for n in range(3):
+        assert sh.save(body(n=n + 1, source=f"conn-{n}"), cfg, at(n))["ok"] is True
+    message = refused(lambda: sh.save(body(n=9, source="conn-9"), cfg, at(9)), 409)
+    assert "3 sources" in message and cfg["hermes_home"] not in message
+    assert not store(cfg, source="conn-9").parent.exists()
+    assert sh.save(body(n=10, source="conn-1"), cfg, at(10))["ok"] is True   # an existing source keeps working
+    assert sh.save(body(n=11), cfg, at(11))["ok"] is True                    # ``local`` is never refused
+    assert sh.save(body(n=12, source="conn-1", bot="conn-1"), cfg, at(12))["ok"] is True  # a bot named like its source
+
+
+def test_the_number_of_bots_below_a_connection_is_capped_but_not_below_local(cfg, monkeypatch):
+    monkeypatch.setattr(sh, "MAX_BOTS", 2)
+    for n in range(2):
+        assert sh.save(body(n=n + 1, source="conn-1", bot=f"bot-{n}"), cfg, at(n))["ok"] is True
+    assert "2 bots" in refused(lambda: sh.save(body(n=5, source="conn-1", bot="bot-5"), cfg, at(5)), 409)
+    assert not store(cfg, source="conn-1", bot="bot-5").exists()
+    assert sh.save(body(n=6, source="conn-1", bot="bot-1"), cfg, at(6))["ok"] is True
+    for n in range(4):  # local bots are bounded by the profile list instead
+        assert sh.save(body(n=20 + n, bot=f"bot-{n}"), cfg, at(20 + n))["ok"] is True

@@ -1,4 +1,4 @@
-"""Invented ``pixelhq-remote/1`` documents and a stand-in for ``subprocess.run`` (no SSH ever runs in a test)."""
+"""Invented ``pixelhq-remote/1`` documents and a stand-in for ``remote.bounded_run`` (no SSH ever runs in a test)."""
 from __future__ import annotations
 
 import datetime as dt
@@ -42,7 +42,7 @@ def done(stdout: bytes = b"", returncode: int = 0, stderr: bytes = b"") -> subpr
 
 
 class FakeSsh:
-    """Replaces ``subprocess.run``: records every call and answers per destination.
+    """Replaces ``remote.bounded_run``: records every call and answers per destination.
 
     An outcome is bytes (stdout of a successful run), a ``CompletedProcess``, an exception (raised) or a callable
     (called, its result is used again as an outcome). Calls for a destination without an outcome fail the test.

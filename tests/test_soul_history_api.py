@@ -235,3 +235,74 @@ def test_json_media_types_with_parameters_are_accepted(app, fleet, content_type)
                                    headers={"content-type": content_type})
         assert result.status_code == 200 and result.json()["ok"] is True
     run(app, scenario)
+
+
+def test_a_local_save_for_an_unknown_bot_is_404_and_creates_nothing(app, fleet):
+    async def scenario(client):
+        for n in range(5):
+            result = await client.post("/soul-history", json=save_body(n=n + 1, bot=f"stranger-{n}"))
+            assert result.status_code == 404
+            assert result.json() == {"ok": False, "message": "bot: not a profile of this installation."}
+        assert not (fleet.root / "plugin-data" / "pixel-hq" / "soul-history").exists()
+        assert (await client.post("/soul-history", json=save_body(bot="default"))).json()["ok"] is True
+        assert (await client.post("/soul-history", json=save_body(bot="remote-bot", source="conn-1"))).json()["ok"] is True
+    run(app, scenario)
+
+
+def test_an_oversized_body_is_refused_while_it_arrives(app, fleet):
+    """Neither a declared length nor a chunked upload over the limit is collected first."""
+    received = []
+
+    async def chunks():
+        for _ in range(64):
+            received.append(1)
+            yield b"x" * (64 * 1024)
+
+    async def scenario(client):
+        declared = await client.post("/soul-history", content=b"x" * (api.SOUL_BODY_LIMIT + 1),
+                                     headers={"content-type": "application/json"})
+        assert declared.status_code == 400 and declared.json() == {"ok": False, "message": "body: too large."}
+        streamed = await client.post("/soul-history", content=chunks(), headers={"content-type": "application/json"})
+        assert streamed.status_code == 400 and streamed.json() == {"ok": False, "message": "body: too large."}
+        assert len(received) < 16, "the upload was not read to its end"
+    run(app, scenario)
+
+
+def test_the_body_reader_stops_at_the_limit():
+    class Upload:
+        def __init__(self, declared=None):
+            self.sent, self.headers = 0, ({"content-length": declared} if declared else {})
+
+        async def stream(self):
+            while True:
+                self.sent += 1
+                yield b"x" * 1024
+
+    upload = Upload()
+    assert asyncio.run(api._body(upload, 4096)) is None and upload.sent == 5
+    declared = Upload("5000")
+    assert asyncio.run(api._body(declared, 4096)) is None and declared.sent == 0  # refused by its declared length
+
+
+@pytest.mark.parametrize("path", ["/blocker/action", "/review", "/roster"])
+@pytest.mark.parametrize("content_type", [None, "text/plain", "application/x-www-form-urlencoded", "multipart/form-data"])
+def test_every_writing_route_refuses_a_body_that_is_not_declared_as_json(app, fleet, monkeypatch, path, content_type):
+    """Independent of the framework version: a simple cross-origin POST (no CORS preflight) never reaches a handler."""
+    for name in ("actions", "reviews", "roster"):
+        module = api._module(name)
+        monkeypatch.setattr(module, {"actions": "run", "reviews": "append", "roster": "save"}[name],
+                            lambda *a, **k: pytest.fail("handler reached"))
+
+    async def scenario(client):
+        headers = {"content-type": content_type} if content_type else {}
+        result = await client.post(path, content=b'{"reset": true}', headers=headers)
+        assert result.status_code == 415 and result.json() == {"detail": "body: expected application/json."}
+    run(app, scenario)
+
+
+@pytest.mark.parametrize("path", ["/blocker/action", "/review", "/roster"])
+def test_the_writing_routes_still_take_json_with_a_charset(app, fleet, path):
+    async def scenario(client):
+        result = await client.post(path, content=b"{}", headers={"content-type": "application/json; charset=utf-8"})
+        assert result.status_code == 200 and result.json()["ok"] is False
+    run(app, scenario)

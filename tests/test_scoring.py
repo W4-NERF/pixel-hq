@@ -355,3 +355,77 @@ def test_unparseable_deep_json_does_not_abort_review_loading(fleet):
     records, warnings = scoring().parse_reviews([fleet.reviews_path])
     assert len(records) == 1
     assert len(warnings) == 1
+
+
+# ---------------------------------------------------------------- a ledger path somebody else may have chosen
+
+GOOD = b'{"agent":"ops-bot","verdict":"pass"}\n'
+
+
+def test_a_device_or_directory_as_ledger_is_ignored_with_a_warning(fleet, tmp_path):
+    import os
+
+    module = scoring()
+    targets = [tmp_path]
+    if os.path.exists("/dev/zero"):
+        targets.append("/dev/zero")  # endless: reading it would never return
+    for target in targets:
+        records, warnings = module.parse_reviews([target])
+        assert records == [] and len(warnings) == 1
+        assert "not a regular file, ignored" in warnings[0] or "Error" in warnings[0]  # Windows refuses to open a directory
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "mkfifo"), reason="needs named pipes")
+def test_a_named_pipe_as_ledger_does_not_block_the_reader(fleet, tmp_path):
+    import os
+
+    pipe = tmp_path / "reviews.jsonl"
+    os.mkfifo(pipe)
+    records, warnings = scoring().parse_reviews([pipe])  # opening it for reading used to wait for a writer
+    assert records == [] and warnings == ["reviews.jsonl: not a regular file, ignored"]
+
+
+def test_an_overlong_line_is_one_invalid_record_and_later_lines_still_count(fleet):
+    module = scoring()
+    long_line = b'{"agent":"ops-bot","verdict":"pass","ref":"' + b"x" * (3 * module.MAX_REVIEW_LINE) + b'"}\n'
+    fleet.reviews_path.write_bytes(GOOD + long_line + GOOD + b"x" * (module.MAX_REVIEW_LINE + 5))
+    records, warnings = module.parse_reviews([fleet.reviews_path])
+    assert len(records) == 2
+    assert warnings == ["reviews.jsonl:2: invalid review record", "reviews.jsonl:4: invalid review record"]
+
+
+def test_a_line_of_exactly_the_limit_is_read(fleet):
+    module = scoring()
+    head = b'{"agent":"ops-bot","verdict":"pass","ref":"'
+    line = head + b"x" * (module.MAX_REVIEW_LINE - len(head) - 2) + b'"}'
+    assert len(line) == module.MAX_REVIEW_LINE
+    fleet.reviews_path.write_bytes(line + b"\n" + line)  # with and without the final line break
+    records, warnings = module.parse_reviews([fleet.reviews_path])
+    assert len(records) == 2 and warnings == []
+
+
+def test_warnings_per_ledger_are_capped_with_a_count_of_the_rest(fleet):
+    module = scoring()
+    fleet.reviews_path.write_bytes(b"{broken}\n" * (module.MAX_REVIEW_WARNINGS + 7) + GOOD)
+    records, warnings = module.parse_reviews([fleet.reviews_path])
+    assert len(records) == 1 and len(warnings) == module.MAX_REVIEW_WARNINGS + 1
+    assert warnings[-1] == "reviews.jsonl: 7 more invalid review records"
+
+
+def test_reading_stops_at_the_size_limit_with_a_warning(fleet, monkeypatch):
+    module = scoring()
+    monkeypatch.setattr(module, "MAX_REVIEW_BYTES", 3 * len(GOOD))
+    fleet.reviews_path.write_bytes(GOOD * 50)
+    records, warnings = module.parse_reviews([fleet.reviews_path])
+    assert len(records) == 4 and warnings == ["reviews.jsonl: only the first 0 MiB are read"]
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "geteuid"), reason="needs POSIX file owners")
+def test_with_an_owner_a_ledger_of_another_user_is_ignored(fleet):
+    import os
+
+    fleet.reviews_path.write_bytes(GOOD)
+    mine = os.stat(fleet.reviews_path).st_uid
+    assert len(scoring().parse_reviews([fleet.reviews_path], owner=mine)[0]) == 1
+    records, warnings = scoring().parse_reviews([fleet.reviews_path], owner=mine + 1)
+    assert records == [] and warnings == ["reviews.jsonl: not owned by the owner of its Hermes home, ignored"]

@@ -85,9 +85,31 @@ def read_kanban(cfg: dict | None = None) -> scoring.KanbanIndex:
 
 
 # ---------------------------------------------------------------- reactor (GPU + LLM serving)
+HTTP_SCHEMES = ("http", "https")
+MAX_HTTP_BYTES = 4 << 20  # one Prometheus or model-list answer; a larger one is refused, never buffered
+
+
+class _HttpOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect may not leave http(s): the default handler would also follow one to ``ftp:``."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme not in HTTP_SCHEMES:
+            raise urllib.error.HTTPError(newurl, code, "redirect to an unsupported scheme", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_HttpOnlyRedirects)
+
+
 def http_json(url: str, timeout: float = 4.0):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
-        return json.loads(r.read().decode())
+    """GET one JSON document over http(s). Other schemes (``file:``, ``ftp:``) and answers over 4 MiB are refused."""
+    if urllib.parse.urlsplit(url).scheme not in HTTP_SCHEMES:
+        raise ValueError("unsupported URL scheme")
+    with _OPENER.open(url, timeout=timeout) as r:
+        raw = r.read(MAX_HTTP_BYTES + 1)
+    if len(raw) > MAX_HTTP_BYTES:
+        raise ValueError("answer too large")
+    return json.loads(raw.decode())
 
 
 def prom(q: str, cfg: dict, state: dict | None = None) -> list:
@@ -127,8 +149,10 @@ def _sample(result) -> float | None:
 
 
 def _instance(result) -> str | None:
+    """The ``instance`` label when it is text; anything else (a list or object is no dictionary key) counts as missing."""
     metric = result.get("metric") if isinstance(result, dict) else None
-    return metric.get("instance") if isinstance(metric, dict) else None
+    value = metric.get("instance") if isinstance(metric, dict) else None
+    return value if isinstance(value, str) else None
 
 
 def read_reactor(cfg: dict | None = None) -> dict | None:
@@ -146,8 +170,9 @@ def read_reactor(cfg: dict | None = None) -> dict | None:
     if cfg["model_endpoint"]:
         try:
             model = http_json(cfg["model_endpoint"].rstrip("/") + "/v1/models")["data"][0]["id"]
+            model = clip(model, 120, collapse_whitespace=True) if isinstance(model, str) else None
         except Exception:
-            pass
+            model = None
 
     def one(q: str):
         r = prom(q, cfg, state)
@@ -177,6 +202,15 @@ def read_reactor(cfg: dict | None = None) -> dict | None:
     alias = cfg["node_aliases"] or {}
     return {"nodes": [{"id": alias.get(k, k), **v} for k, v in sorted(nodes.items(), key=lambda kv: str(kv[0]))],
             "model": model, "engine": p, "srv": srv if any(v is not None for v in srv.values()) else None}
+
+
+def reactor_or_none(cfg: dict, warnings: list[str]) -> dict | None:
+    """The reactor panel never takes the snapshot down: an answer of an unexpected shape is one warning."""
+    try:
+        return read_reactor(cfg)
+    except Exception as exc:
+        warnings.append(clip(f"reactor: unavailable ({type(exc).__name__})", 120))
+        return None
 
 
 # ---------------------------------------------------------------- assemble
@@ -340,7 +374,7 @@ def collect() -> dict:
     known = {b["id"] for b in bots}
     events = [e for e in (qc_recent + kevents) if e["bot"] in known]
     events.sort(key=lambda e: e["ts"], reverse=True)
-    return {"generated": now, "bots": bots, "reactor": read_reactor(cfg), "events": events[:40],
+    return {"generated": now, "bots": bots, "reactor": reactor_or_none(cfg, warnings), "events": events[:40],
             "blockers": blockers, "boardErrors": berrs, "warnings": warnings,
             "remoteSources": merged["sources"], "remoteBlockers": merged["blockers"], "remoteBoards": merged["boards"],
             "unassigned": {k: len(v) for k, v in quests.items() if k not in known},
