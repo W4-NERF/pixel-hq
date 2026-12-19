@@ -1,11 +1,12 @@
 """R5-02: fetching remote sources: the fixed ssh call, file sources, validation, last good document, footer status.
 
-``subprocess.run`` is replaced by ``tests.remote_samples.FakeSsh``; nothing here runs ssh, and ``conftest`` denies any
-other process start.
+``remote.bounded_run`` is replaced by ``tests.remote_samples.FakeSsh``; nothing here runs ssh, and ``conftest`` denies any
+other process start. ``bounded_run`` itself is exercised with offline Python children.
 """
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -22,7 +23,7 @@ MiB = 1 << 20
 @pytest.fixture
 def ssh(monkeypatch):
     fake = FakeSsh()
-    monkeypatch.setattr(subprocess, "run", fake)
+    monkeypatch.setattr(remote, "bounded_run", fake)
     return fake
 
 
@@ -52,9 +53,8 @@ def test_the_ssh_call_is_the_exact_fixed_argument_list_without_a_shell(ssh, tmp_
     src, status = one("ssh:ops@atlas.example", tmp_path, timeout=7)
     [(argv, kwargs)] = ssh.calls
     assert argv == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-T", "ops@atlas.example", "pixelhq-export"]
-    assert {key: kwargs[key] for key in ("shell", "timeout", "capture_output")} == {"shell": False, "timeout": 7,
-                                                                                    "capture_output": True}
-    assert set(kwargs) == {"shell", "timeout", "capture_output", "env"}
+    assert {key: kwargs[key] for key in ("timeout", "limit")} == {"timeout": 7, "limit": MiB}
+    assert set(kwargs) == {"timeout", "limit", "env"}
     assert status["text"] == "ok · 0 s" and src.doc["source"] == "atlas"
 
 
@@ -66,14 +66,52 @@ def test_only_ssh_sources_start_a_process_and_each_exactly_once(ssh, tmp_path):
     assert [src.label for src in sources] == ["atlas", "mirror", "harbor"]
 
 
-def test_no_shell_flag_and_a_single_run_call_in_the_sources():
+def test_no_shell_flag_and_a_single_process_start_in_the_sources():
     forbidden = "shell" + "=True"  # assembled: the acceptance grep must find no such text in any source file
     for folder in ("pixelhq", "dashboard"):
         for path in (ROOT / folder).rglob("*.py"):
             assert forbidden not in path.read_text(encoding="utf-8"), path
     code = (ROOT / "pixelhq" / "remote.py").read_text(encoding="utf-8")
-    assert code.count("subprocess.run(") == 1 and "shell=False" in code
-    assert not any(word in code for word in ("os.system", "Popen", "os.popen", "check_output", "shlex"))
+    assert code.count("subprocess.Popen(") == 1 and code.count("subprocess.run(") == 0 and "shell=False" in code
+    assert code.count("bounded_run(") == 2  # the definition and the one ssh call
+    assert not any(word in code for word in ("os.system", "os.popen", "check_output", "capture_output", "shlex"))
+
+
+# ---------------------------------------------------------------- the bounded child (offline Python children)
+def child(code: str, *, timeout: float = 20, limit: int = 1000):
+    return remote.bounded_run([sys.executable, "-c", code], timeout=timeout, limit=limit, env=dict(os.environ))
+
+
+def test_bounded_run_returns_the_output_and_exit_code_of_a_small_child():
+    done = child("import sys; sys.stdout.write('ok'); sys.stderr.write('x' * 100000); sys.exit(3)")
+    assert (done.returncode, done.stdout, done.stderr) == (3, b"ok", b"")
+
+
+def test_bounded_run_stops_a_child_that_prints_more_than_the_limit():
+    endless = "import sys\nwhile True: sys.stdout.buffer.write(b'x' * 65536)"
+    started = time.monotonic()
+    done = child(endless, timeout=60)
+    assert len(done.stdout) == 1001 and done.returncode != 0  # one byte over the limit is all that was ever read
+    assert time.monotonic() - started < 30
+
+
+def test_bounded_run_times_out_a_silent_child_and_a_child_that_closed_its_output():
+    for code in ("import time; time.sleep(60)", "import os, time; os.close(1); time.sleep(60)"):
+        started = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            child(code, timeout=1)
+        assert time.monotonic() - started < 30
+
+
+def test_bounded_run_gives_the_child_no_input_and_only_the_given_environment():
+    code = "import os, sys; sys.stdout.write(repr((sys.stdin.read(), os.environ.get('PIXELHQ_PROBE'))))"
+    done = remote.bounded_run([sys.executable, "-c", code], timeout=20, limit=1000, env={**os.environ, "PIXELHQ_PROBE": "1"})
+    assert done.stdout == b"('', '1')"
+
+
+def test_an_oversized_answer_is_invalid_even_though_the_stopped_child_reports_a_failure(ssh, tmp_path):
+    ssh.outcomes["atlas"] = done(b"x" * (MiB + 1), returncode=-9)
+    assert one("ssh:atlas", tmp_path)[1]["text"] == "invalid (output over 1 MiB)"
 
 
 @pytest.mark.parametrize("outcome, text", [
@@ -408,3 +446,18 @@ def test_remote_schema_is_what_validates(ssh, tmp_path, monkeypatch):
     ssh.outcomes["atlas"] = raw(document())
     fetch(["ssh:atlas"], tmp_path)
     assert len(seen) == 1
+
+
+def test_a_document_cannot_take_the_configured_name_of_another_source(tmp_path):
+    put(tmp_path, "alpha", json.dumps(document("beta", bots=[bot(id="intruder")])))  # alpha calls itself "beta"
+    put(tmp_path, "beta", json.dumps(document("beta", bots=[bot(id="resident")])))
+    for entries in (["file:alpha", "file:beta"], ["file:beta", "file:alpha"]):
+        remote.reset()
+        labels = {src.name: (src.label, src.doc["bots"][0]["id"]) for src in fetch(entries, tmp_path)}
+        assert labels == {"alpha": ("alpha", "intruder"), "beta": ("beta", "resident")}
+
+
+def test_a_document_keeps_its_own_label_when_no_source_is_configured_under_it(tmp_path):
+    put(tmp_path, "alpha", json.dumps(document("atlas")))
+    put(tmp_path, "beta", json.dumps(document("beta")))
+    assert [src.label for src in fetch(["file:alpha", "file:beta"], tmp_path)] == ["atlas", "beta"]

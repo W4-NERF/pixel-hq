@@ -4,6 +4,41 @@ All notable changes to Pixel HQ are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Version dates below come from git history;
 verification limits are stated separately from implemented changes.
 
+## [Unreleased]
+
+### Security
+
+Hardening from a code review of 1.4.0; none of the points below was known to be exploited.
+
+- **Page**: the embedded page now carries its own Content-Security-Policy (`default-src 'none'`, the one inline script
+  allowed by its SHA-256 hash, embedded fonts only). Every value was and is escaped by the UI; the policy is a second
+  layer, so that markup which ever slipped through could neither run code nor reach the host bridge.
+- **Remote sources over SSH**: at most 1 MiB of the child's output is read; a source that prints more is stopped
+  instead of being buffered completely first. Its error output is discarded.
+- **Remote source labels**: a document can no longer take the configured name of another source (the other source
+  used to be renamed with a suffix).
+- **Writing routes** (`/blocker/action`, `/review`, `/roster`): bodies that are not declared as `application/json`
+  are refused with 415 by the plugin itself, like `/soul-history` already did, instead of relying on the framework.
+- **SOUL history**: a `local` save is accepted only for a profile of this installation (404 otherwise); the number of
+  other sources (16) and of bots per source (64) is capped; a body over 512 KiB is refused while it arrives.
+- **Reactor endpoints**: `prometheus_url` and `model_endpoint` must be `http://` or `https://` URLs (anything else is
+  dropped with a warning), redirects cannot leave http(s), answers over 4 MiB are refused, and a metric label or
+  model name of an unexpected type no longer fails the whole snapshot.
+- **Review ledgers**: only regular files are read (a pipe or device named as ledger is ignored with a warning), lines
+  over 64 KiB count as one invalid record, and warnings per ledger are capped. The exporter additionally reads a
+  home's ledger only when the file belongs to the owner of that home.
+- **Kanban actions**: `var/` and `var/archived-workspaces/` are created with mode 0700 and `var/actions.jsonl` with
+  0600; file paths in CLI output shown on the page are masked; board and card ids are matched in full (a trailing
+  line break is no longer accepted).
+
+### Changed
+
+- A review ledger owned by another user than its Hermes home is no longer read **by the exporter** (warning
+  “not owned by the owner of its Hermes home”). The local collector is unchanged.
+- `prometheus_url` / `model_endpoint` values without an `http://` or `https://` scheme (they never worked) now show
+  a configuration warning instead of failing silently.
+- `docs/video/film.js` opens the page with `bypassCSP`, because it adds its own stage script.
+
 ## [1.4.0] - 2026-11-18
 
 ### Added

@@ -19,7 +19,7 @@ import sys
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 
@@ -68,7 +68,24 @@ async def page():
     return {"html": _module("page").page_html(None)}
 
 
-@router.post("/blocker/action")
+NOT_JSON = "body: expected application/json."
+
+
+def _is_json(request: Request) -> bool:
+    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    return media_type == "application/json" or media_type.endswith("+json")
+
+
+def _json_only(request: Request) -> None:
+    """Every writing route accepts JSON only, whatever the framework version does with other bodies.
+
+    A ``text/plain`` or form POST is a "simple" cross-origin request: a browser sends it without a CORS preflight.
+    """
+    if not _is_json(request):
+        raise HTTPException(status_code=415, detail=NOT_JSON)
+
+
+@router.post("/blocker/action", dependencies=[Depends(_json_only)])
 async def blocker_action(body: dict):
     """Action on a blocked card (logic in pixelhq/actions.py; writes only through the kanban CLI)."""
     result = await asyncio.to_thread(_module("actions").run, body or {})
@@ -86,7 +103,7 @@ def _append_review(body: dict) -> dict:
     return _module("reviews").append(body, cfg, known)
 
 
-@router.post("/review")
+@router.post("/review", dependencies=[Depends(_json_only)])
 async def review(body: dict):
     """Write only to the review JSONL, then invalidate even an in-flight snapshot."""
     async with _lock:
@@ -103,7 +120,7 @@ def _save_roster(body: dict) -> dict:
     return _module("roster").save(body, cfg, profiles)
 
 
-@router.post("/roster")
+@router.post("/roster", dependencies=[Depends(_json_only)])
 async def roster(body: dict):
     """Save only the fixed plugin-data roster; serialize writes with snapshot collection."""
     async with _lock:
@@ -130,22 +147,44 @@ async def _soul_call(function, *args):
         return _refused(exc)
 
 
+async def _body(request: Request, limit: int) -> bytes | None:
+    """The request body, or None as soon as it exceeds ``limit``: an oversized upload is never held in memory."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > limit:
+        return None
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _save_soul(body, cfg: dict) -> dict:
+    collect = _module("collect")
+
+    def known() -> set:
+        profiles = collect.read_profiles(cfg=cfg)
+        return {str(name).lower() for name in profiles} | {
+            str(bot["id"]).lower() for bot in collect.roster_bots(profiles, cfg=cfg)}
+    return _module("soul_history").save(body, cfg, known=known)
+
+
 @router.post("/soul-history")
 async def soul_history_save(request: Request):
     """Back up the previous SOUL (pixelhq/soul_history.py); the body never chooses a path."""
     history = _module("soul_history")
-    # Like the ``body: dict`` routes, accept JSON only: a text/plain POST needs no CORS preflight.
-    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
-    if media_type != "application/json" and not media_type.endswith("+json"):
-        return _refused(history.HistoryError("body: expected application/json.", 415))
-    raw = await request.body()
-    if len(raw) > SOUL_BODY_LIMIT:
+    if not _is_json(request):
+        return _refused(history.HistoryError(NOT_JSON, 415))
+    raw = await _body(request, SOUL_BODY_LIMIT)
+    if raw is None:
         return _refused(history.HistoryError("body: too large."))
     try:
         body = json.loads(raw)
     except (ValueError, RecursionError):  # malformed, not UTF-8, or nested too deeply
         return _refused(history.HistoryError("body: expected JSON."))
-    return await _soul_call(history.save, body)
+    return await _soul_call(_save_soul, body)
 
 
 @router.get("/soul-history")

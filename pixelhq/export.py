@@ -25,6 +25,7 @@ import argparse
 import contextlib
 import datetime as dt
 import json
+import os
 import re
 import socket
 import sys
@@ -41,11 +42,10 @@ from . import config as cfgmod
 from . import dbutil, live, remote_schema, scoring
 from . import profiles as profilemod
 from .blockers import CAT_ORDER, read_blockers
-from .common import boards, state_db
+from .common import boards, mask_paths, state_db
 from .remote_schema import clean_text
 
 BOARD_FALLBACK = "board"
-PATH_RE = re.compile(r"(?<![\w.-])(?:/[\w.@+~ -]+)+|[A-Za-z]:[\\/][^\s'\"]+")
 LIST_ORDER = ("blockers", "bots", "boards")  # truncated in this order when the document is too large
 DAY_S = 86400
 NO_ROSTER = {"bots": []}
@@ -252,11 +252,26 @@ def read_bot(name: str, home: Home, quests: list[dict], score: dict, now: float,
     return bot
 
 
+def _owner(home: Path) -> int | None:
+    """The user id that owns a Hermes home, None where that does not exist (Windows) or cannot be read.
+
+    Each home's settings name its review ledger, and an exporter that reads several accounts' homes follows
+    those paths with its own rights: a ledger is therefore read only when it belongs to the owner of its home.
+    """
+    if not hasattr(os, "geteuid"):
+        return None
+    try:
+        return os.stat(home).st_uid
+    except OSError:
+        return None
+
+
 def read_bots(homes: list[Home], kanban: scoring.KanbanIndex, now: float, include_args: bool,
               warnings: list[str]) -> list[dict]:
     bots = []
     for home in homes:
-        reviews, review_warnings = scoring.parse_reviews([home.cfg["reviews_path"], home.cfg["legacy_ledger_path"]])
+        reviews, review_warnings = scoring.parse_reviews([home.cfg["reviews_path"], home.cfg["legacy_ledger_path"]],
+                                                         owner=_owner(home.path))
         warnings.extend(review_warnings)
         scores = scoring.compute(list(home.profiles), kanban, reviews, home.cfg)
         for name in home.profiles:
@@ -288,7 +303,7 @@ def read_cards(homes: list[Home], found: list[Board], warnings: list[str]) -> li
 # ---------------------------------------------------------------- document
 def _warning(text) -> str:
     """One warning: no absolute paths (the reader must not learn this host's layout), clean, at most 160 characters."""
-    return clean_text(PATH_RE.sub("<path>", str(text)), remote_schema.MAX_WARNING)
+    return clean_text(mask_paths(text), remote_schema.MAX_WARNING)
 
 
 def _warning_list(notes: list[str], warnings: list[str]) -> list[str]:

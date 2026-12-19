@@ -5,7 +5,8 @@ decides how often; there is no loop or timer here), parsed, and checked by :func
 
 Two kinds of source:
 
-* ``ssh:<destination>``: one fixed command, never a shell. The remote key's forced command decides what runs.
+* ``ssh:<destination>``: one fixed command, never a shell. The remote key's forced command decides what runs. At most
+  1 MiB of its output is ever read: a child that prints more is stopped, its error stream is discarded.
 * ``file:<name>``: ``<root>/plugin-data/pixel-hq/remote/<name>.json``, a regular file (no symlink) of at most 1 MiB.
 
 The last good document of every source stays in this process's memory (never on disk) so that a failing source is
@@ -87,21 +88,56 @@ def ssh_env() -> dict[str, str]:
     return {name: os.environ[name] for name in SSH_ENV if name in os.environ}
 
 
+def bounded_run(argv: list[str], *, timeout: float, limit: int, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """Run ``argv`` without a shell and keep at most ``limit + 1`` bytes of its standard output.
+
+    Capturing the whole output first would buffer whatever the child prints before any size check can run, so a
+    source could exhaust this process's memory. Here the child is stopped as soon as it has printed more than
+    ``limit`` bytes or ``timeout`` seconds have passed (then :class:`subprocess.TimeoutExpired` is raised). The child
+    reads nothing from this process and its error stream is discarded, never buffered.
+    """
+    proc = subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=env)
+    expired = threading.Event()
+
+    def stop() -> None:
+        expired.set()
+        proc.kill()
+
+    timer = threading.Timer(timeout, stop)
+    timer.daemon = True
+    timer.start()
+    try:
+        with proc.stdout:
+            data = proc.stdout.read(limit + 1)  # returns at end of output, or with the first byte over the limit
+            if len(data) > limit:
+                proc.kill()
+        returncode = proc.wait()
+    finally:
+        timer.cancel()
+        if proc.poll() is None:  # only after an error above: never leave the child running
+            proc.kill()
+            proc.wait()
+    if expired.is_set() and returncode != 0:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    return subprocess.CompletedProcess(argv, returncode, stdout=data, stderr=b"")
+
+
 def _ssh(dest: str, timeout: float) -> bytes:
     """The only command this module ever runs; the destination was validated by ``config.valid_remote_entry``."""
     try:
-        done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-T", dest, "pixelhq-export"],
-                              shell=False, timeout=timeout, capture_output=True, env=ssh_env())
+        done = bounded_run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-T", dest, "pixelhq-export"],
+                           timeout=timeout, limit=remote_schema.MAX_BYTES, env=ssh_env())
     except subprocess.TimeoutExpired:
         raise FetchError("unreachable", "timeout") from None
     except OSError:
         raise FetchError("unreachable", "ssh unavailable") from None
+    if isinstance(done.stdout, bytes) and len(done.stdout) > remote_schema.MAX_BYTES:
+        raise FetchError("invalid", "output over 1 MiB")  # checked first: the child was stopped because of it
     if done.returncode != 0:
         raise FetchError("unreachable", f"exit {done.returncode}")  # stderr may name hosts or paths: never shown
     if not isinstance(done.stdout, bytes):
         raise FetchError("invalid", "no output")
-    if len(done.stdout) > remote_schema.MAX_BYTES:
-        raise FetchError("invalid", "output over 1 MiB")
     return done.stdout
 
 
@@ -198,10 +234,17 @@ def _settle(src: Source, outcome, stamp: float) -> None:
 
 
 def _labels(sources: list[Source]) -> None:
-    """The document's own ``source`` when no other source shows it already, else the configured name (numbered if needed)."""
+    """The document's own ``source``, unless another source shows it already or it is another source's configured name.
+
+    The configured names are the operator's: a document that calls itself by the name of a different configured source
+    is shown under its own configured name instead, so one host cannot take another host's label (and with it the
+    roster entries that name that label).
+    """
+    configured = {src.name for src in sources}
     used: set[str] = set()
     for src in sources:
-        wanted = [src.doc["source"], src.name] if src.doc else [src.name]
+        own = src.doc["source"] if src.doc else None
+        wanted = [own, src.name] if own and (own == src.name or own not in configured) else [src.name]
         src.label = next((label for label in wanted if label not in used), None) or _unique(src.name, used)
         used.add(src.label)
 

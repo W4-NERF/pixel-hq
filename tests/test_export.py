@@ -587,3 +587,44 @@ def test_the_script_entry_stops_bytecode_before_any_package_import():
     switch = source.index("sys.dont_write_bytecode = True")
     assert switch < source.index("from . import"), "the switch must come before the first package import"
     assert source[:switch].count("\nfrom .") == 0 and 'if __name__ == "__main__":' in source[switch - 80:switch]
+
+
+# ---------------------------------------------------------------- a home's settings name its own ledger
+
+def _point_ledger(home: Path, target) -> None:
+    directory = home / "plugin-data" / "pixel-hq"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text(json.dumps({"reviews_path": str(target)}), encoding="utf-8")
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/zero"), reason="needs a device file")
+def test_a_home_that_names_a_device_as_its_ledger_does_not_stop_the_export(remote):
+    _point_ledger(remote.harbor, remote.harbor / "absent.jsonl")
+    before = by_key(run_export(remote)["bots"], "id", "harbor-bot")["xp"]
+    _point_ledger(remote.harbor, "/dev/zero")
+    doc = run_export(remote)
+    assert by_key(doc["bots"], "id", "harbor-bot")["xp"] == before
+    assert any("zero: not a regular file" in warning for warning in doc["warnings"])
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="needs POSIX file owners")
+def test_a_ledger_that_does_not_belong_to_the_owner_of_its_home_is_not_read(remote, tmp_path, monkeypatch):
+    foreign = tmp_path / "other-account" / "reviews.jsonl"
+    foreign.parent.mkdir()
+    foreign.write_text('{"agent": "harbor-bot", "verdict": "pass"}\n', encoding="utf-8")
+    _point_ledger(remote.harbor, remote.harbor / "absent.jsonl")
+    before = by_key(run_export(remote)["bots"], "id", "harbor-bot")["xp"]
+    _point_ledger(remote.harbor, foreign)
+    assert by_key(run_export(remote)["bots"], "id", "harbor-bot")["xp"] == before + 10  # same owner: read as before
+    owners = {remote.harbor.resolve(): os.getuid() + 1}
+    monkeypatch.setattr(export, "_owner", lambda home: owners.get(Path(home).resolve(), os.getuid()))
+    doc = run_export(remote)
+    assert by_key(doc["bots"], "id", "harbor-bot")["xp"] == before
+    assert any("reviews.jsonl: not owned by the owner of its Hermes home" in warning for warning in doc["warnings"])
+    assert str(tmp_path) not in json.dumps(doc)
+
+
+def test_the_owner_of_a_home_is_its_directory_owner_or_unknown(remote, tmp_path):
+    if hasattr(os, "geteuid"):
+        assert export._owner(remote.harbor) == os.stat(remote.harbor).st_uid
+    assert export._owner(tmp_path / "absent") is None

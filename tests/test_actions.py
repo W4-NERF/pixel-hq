@@ -1,6 +1,8 @@
 """Action guards and CLI argv; subprocesses are always replaced by an in-memory fake."""
 import json
+import os
 import sqlite3
+import stat
 import subprocess
 from types import SimpleNamespace
 
@@ -245,3 +247,39 @@ def test_audit_log_failure_after_the_cli_ran_still_reports_the_result(action_cas
     assert len(case.calls) == 1
     assert any("audit log" in warning for warning in result["warnings"])
     assert "Sample read-only checkout" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("field, value, error", [("board", "platform\n", "unknown board"), ("id", "t_abcdef12\n", "invalid card id")])
+def test_a_trailing_line_break_does_not_pass_the_board_or_card_pattern(action_case, field, value, error):
+    case = action_case
+    (case.db.parent.parent / "platform\n").mkdir()  # even a board directory of that name does not make it valid
+    (case.db.parent.parent / "platform\n" / "kanban.db").write_bytes(case.db.read_bytes())
+    assert case.module.run(case.body | {field: value}) == {"ok": False, "error": error}
+    assert case.calls == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_the_audit_log_and_the_workspace_copies_are_private(action_case, fleet, tmp_path, monkeypatch):
+    case = action_case
+    log, backups = tmp_path / "var" / "actions.jsonl", tmp_path / "var" / "archived-workspaces"
+    monkeypatch.setattr(case.module, "LOG", log)
+    monkeypatch.setattr(case.module, "WS_BACKUP", backups)
+    log.parent.mkdir(mode=0o755)
+    log.write_text("", encoding="utf-8")
+    log.chmod(0o644)  # written by an older version
+    workspace = fleet.root / "kanban" / "boards" / "platform" / "workspaces" / case.tid
+    workspace.mkdir(parents=True)
+    (workspace / "notes.txt").write_text("sample", encoding="utf-8")
+    assert case.module.run(case.body | {"action": "archive"})["ok"] is True
+    assert [stat.S_IMODE(path.stat().st_mode) for path in (log.parent, log, backups)] == [0o700, 0o600, 0o700]
+    assert len(list(backups.glob("platform/*/notes.txt"))) == 1 and len(log.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_paths_in_the_cli_output_are_masked_for_the_page(action_case, monkeypatch):
+    case = action_case
+    def failing(argv, **kwargs):
+        return SimpleNamespace(returncode=1, stdout="", stderr="cannot open /home/sample-user/.hermes/kanban/boards/platform: denied\n")
+    monkeypatch.setattr(case.module.subprocess, "run", failing)
+    result = case.module.run(case.body)
+    assert result["ok"] is False and "sample-user" not in result["output"] + result["message"]
+    assert "cannot open <path>: denied" in result["output"]

@@ -6,8 +6,10 @@ import contextlib
 import datetime as dt
 import json
 import math
+import os
 import re
 import sqlite3
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypedDict
@@ -134,12 +136,101 @@ def _dims(record: dict) -> dict[str, float]:
     return out
 
 
-def parse_reviews(paths) -> tuple[list[dict], list[str]]:
+MAX_REVIEW_LINE = 64 * 1024        # one record; a longer line is skipped without being held in memory
+MAX_REVIEW_BYTES = 64 << 20        # per ledger; the rest of a larger file is left unread
+MAX_REVIEW_WARNINGS = 20           # per ledger, then one line with the remaining count
+
+
+def _open_ledger(path: Path, owner: int | None):
+    """``(stream, None)`` for a regular ledger file, else ``(None, reason)``.
+
+    The path may come from a configuration somebody else wrote (the exporter reads other accounts' homes), so
+    the file is opened without blocking and checked through its descriptor: a FIFO would hang the reader and a
+    device such as ``/dev/zero`` never ends. With ``owner`` (a user id) a file of any other user is refused.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        reason = None
+        if not stat.S_ISREG(info.st_mode):
+            reason = "not a regular file"
+        elif owner is not None and info.st_uid != owner:
+            reason = "not owned by the owner of its Hermes home"
+        if reason is None:
+            return os.fdopen(fd, "rb"), None
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None, reason
+
+
+def _ledger_lines(stream):
+    """``(number, line)`` per line; ``line`` is None for one over the limit (its rest is skipped) and for the cut-off."""
+    number = total = 0
+    while total <= MAX_REVIEW_BYTES:
+        line = stream.readline(MAX_REVIEW_LINE + 1)
+        if not line:
+            return
+        number, total = number + 1, total + len(line)
+        if len(line) > MAX_REVIEW_LINE and not line.endswith(b"\n"):
+            while line and not line.endswith(b"\n"):
+                line = stream.readline(MAX_REVIEW_LINE)
+                total += len(line)
+            yield number, None
+        else:
+            yield number, line
+    yield 0, None
+
+
+def _review_record(line: bytes) -> dict | None:
+    """One normalised record, None for an unknown verdict; ValueError (or a subclass) for anything malformed."""
+    record = json.loads(line)
+    if not isinstance(record, dict) or not isinstance(record.get("agent"), str) or not record["agent"].strip():
+        raise ValueError("invalid review record")
+    if record.get("verdict") not in VERDICTS:
+        return None
+    source = record.get("source")
+    return {
+        "agent": record["agent"].strip(), "verdict": record["verdict"],
+        "ts": clip(record.get("ts"), 80), "dims": _dims(record),
+        "ref": clip(record.get("ref") or record.get("task"), 200),
+        "parent": record.get("parent", ""), "reviewer": record.get("reviewer", ""),
+        "source": source if source in ("ui", "tool", "agent", "legacy") else "legacy",
+    }
+
+
+def _read_ledger(stream, name: str, records: list[dict], warnings: list[str]) -> None:
+    bad = 0
+    for number, line in _ledger_lines(stream):
+        if number == 0:
+            warnings.append(clip(f"{name}: only the first {MAX_REVIEW_BYTES >> 20} MiB are read", 120))
+            break
+        if line is not None and not line.strip():
+            continue
+        try:
+            if line is None:
+                raise ValueError("line too long")
+            record = _review_record(line)
+        except (ValueError, UnicodeError, RecursionError):
+            bad += 1
+            if bad <= MAX_REVIEW_WARNINGS:
+                warnings.append(clip(f"{name}:{number}: invalid review record", 120))
+            continue
+        if record is not None:
+            records.append(record)
+    if bad > MAX_REVIEW_WARNINGS:
+        warnings.append(clip(f"{name}: {bad - MAX_REVIEW_WARNINGS} more invalid review records", 120))
+
+
+def parse_reviews(paths, *, owner: int | None = None) -> tuple[list[dict], list[str]]:
     """Normalize optional JSONL sources, reading each resolved path at most once.
 
     Old ledgers used ``scores`` or flat dimension keys and ``task`` instead of ``ref``.
     A record without a source is legacy; bad JSON/record lines produce short warnings,
-    while unknown verdicts and missing files are intentionally ignored.
+    while unknown verdicts and missing files are intentionally ignored. Only regular files are read
+    (see ``_open_ledger`` for ``owner``); lines, bytes and warnings per ledger are bounded.
     """
     records, warnings, seen = [], [], set()
     for raw_path in paths:
@@ -150,27 +241,12 @@ def parse_reviews(paths) -> tuple[list[dict], list[str]]:
             continue
         seen.add(path)
         try:
-            with path.open("rb") as stream:
-                for number, line in enumerate(stream, 1):
-                    if not line.strip():
-                        continue
-                    try:
-                        record = json.loads(line)
-                        if not isinstance(record, dict) or not isinstance(record.get("agent"), str) or not record["agent"].strip():
-                            raise ValueError("invalid review record")
-                        if record.get("verdict") not in VERDICTS:
-                            continue
-                    except (ValueError, UnicodeError, RecursionError):
-                        warnings.append(clip(f"{path.name}:{number}: invalid review record", 120))
-                        continue
-                    source = record.get("source")
-                    records.append({
-                        "agent": record["agent"].strip(), "verdict": record["verdict"],
-                        "ts": clip(record.get("ts"), 80), "dims": _dims(record),
-                        "ref": clip(record.get("ref") or record.get("task"), 200),
-                        "parent": record.get("parent", ""), "reviewer": record.get("reviewer", ""),
-                        "source": source if source in ("ui", "tool", "agent", "legacy") else "legacy",
-                    })
+            stream, reason = _open_ledger(path, owner)
+            if stream is None:
+                warnings.append(clip(f"{path.name}: {reason}, ignored", 120))
+                continue
+            with stream:
+                _read_ledger(stream, path.name, records, warnings)
         except FileNotFoundError:
             continue
         except OSError as exc:

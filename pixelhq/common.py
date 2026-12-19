@@ -1,8 +1,11 @@
 """Shared text bounds and read-source paths; configuration is supplied per request."""
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+
+PATH_RE = re.compile(r"(?<![\w.-])(?:/[\w.@+~ -]+)+|[A-Za-z]:[\\/][^\s'\"]+")  # absolute POSIX or Windows paths
 
 
 def clip(value, limit: int, *, collapse_whitespace: bool = False) -> str:
@@ -11,6 +14,11 @@ def clip(value, limit: int, *, collapse_whitespace: bool = False) -> str:
     if collapse_whitespace:
         text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def mask_paths(text) -> str:
+    """``text`` with every absolute path replaced by ``<path>``: a diagnostic must not describe this host's layout."""
+    return PATH_RE.sub("<path>", str(text))
 
 
 def state_db(profile: str, cfg: dict) -> Path:

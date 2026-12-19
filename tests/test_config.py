@@ -267,3 +267,20 @@ def test_a_valid_hermes_home_override_is_kept(config_files, tmp_path):
     cfg = config.load()
     assert cfg["hermes_home"] == str(tmp_path / "other")
     assert not any(w.startswith("hermes_home") for w in cfg["warnings"])
+
+
+@pytest.mark.parametrize("key", ["prometheus_url", "model_endpoint"])
+@pytest.mark.parametrize("url", ["file:///etc/hostname", "ftp://files.example/", "metrics.example:9090", "http://[broken"])
+def test_reactor_endpoints_accept_only_http_urls(config_files, key, url):
+    (config_files / "config.json").write_text(json.dumps({key: url}), encoding="utf-8")
+    cfg = config.load()
+    assert cfg[key] == ""
+    assert cfg["warnings"] == [f"{key}: expected an http:// or https:// URL"] == [cfg["config_error"]]
+
+
+def test_http_and_https_reactor_endpoints_are_kept(config_files):
+    (config_files / "config.json").write_text(json.dumps({
+        "prometheus_url": "http://127.0.0.1:9090", "model_endpoint": "https://models.example/"}), encoding="utf-8")
+    cfg = config.load()
+    assert cfg["prometheus_url"] == "http://127.0.0.1:9090" and cfg["model_endpoint"] == "https://models.example/"
+    assert cfg["warnings"] == []

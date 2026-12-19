@@ -416,7 +416,9 @@ sent”. The footer reports signed raw Kanban/review XP and source warnings.
 - **Reads** (read-only, local): profile directories, their `config.yaml`, `profile.yaml`, `gateway.pid`
   and `state.db` (sessions, last activity, last tool call); `kanban/boards/*/kanban.db` below the root
   Hermes home (cards, events, comments, dependencies); settings, roster and quality ledgers. Profile
-  discovery reads directories directly, without running `hermes profile list`.
+  discovery reads directories directly, without running `hermes profile list`. A quality ledger is read only if it
+  is a regular file (never a pipe or device), one line at a time (a line over 64 KiB counts as one invalid record)
+  and up to 64 MiB.
 - **Other hosts** (only with `remote_sources` set, see [Several hosts](#several-hosts)): one `pixelhq-remote/1` JSON
   document per source, either the output of the fixed SSH command or `plugin-data/pixel-hq/remote/<name>.json`
   (regular file, no symlink, at most 1 MiB). Its content is untrusted input: schema-checked, size-limited, clipped and
@@ -425,22 +427,30 @@ sent”. The footer reports signed raw Kanban/review XP and source warnings.
 - **Profile data** (Desktop only, read): the Config section asks Hermes' `profiles.describe` for the SOUL,
   the model pin, skills, toolsets and MCP server names of a bot when you open it. Remote bots are asked only
   through a Desktop connection that Hermes itself provides. Nothing else of a profile is read this way.
-- **Network**: only the Prometheus and model endpoints you configure, none by default, and — only if you list
+- **Network**: only the Prometheus and model endpoints you configure (`http://` or `https://` URLs only; any other
+  scheme is dropped with a warning, a redirect may not leave http(s), and an answer over 4 MiB is refused), none by
+  default, and — only if you list
   `ssh:` entries in `remote_sources` — SSH to exactly those destinations. That call is always
   `ssh -o BatchMode=yes -o ConnectTimeout=5 -T <destination> pixelhq-export`, run without a shell; nothing else is
   ever executed, and the remote key's forced command decides what actually runs there. The `ssh` child gets an
   explicit environment: only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE` and `SSH_AUTH_SOCK`
   (each only if set), nothing else from the backend's environment. It happens only while a snapshot
-  is being collected (never from a timer or background loop), its output is limited to 1 MiB, and the plugin stores no
+  is being collected (never from a timer or background loop), at most 1 MiB of its output is read (a child that prints
+  more is stopped, its error output is discarded), and the plugin stores no
   credentials (your own `ssh` configuration does the authentication). The other features add no network call by the
   plugin; their requests go through the Hermes Desktop connection.
 - **The exporter** (`pixelhq/export.py`, run on the other host): read-only, writes nothing (no cache, plugin data
   or log; every SQLite file is opened read-only, never creating a file: a WAL database with a `-wal` but no `-shm` file is read without its log and reported with a warning), prints one JSON document to stdout, and omits tool arguments, SOUL,
   configuration and review content unless you pass `--include-tool-args` in its forced command (tool arguments only).
+  Each home's own settings name its review ledger; the exporter reads that file only when it is a regular file owned
+  by the owner of that home directory (otherwise: a warning, and the home's bots are scored without it), so a home
+  cannot point an exporter that runs with more rights at somebody else's file.
 - **Kanban writes**: only on your confirmed action, through the official CLI
   `hermes kanban --board … comment|unblock|archive`, never by database writes and never `archive --rm`.
   Each action is logged in `var/actions.jsonl` in the plugin checkout; archiving first copies the card's
-  workspace to `var/archived-workspaces/`.
+  workspace to `var/archived-workspaces/`. `var/` and the copies directory are kept at mode 0700 and the log at 0600
+  (comments and workspaces can hold private text); file paths in the CLI output shown on the page are replaced by
+  `<path>`.
 - **Reviews**: confirmed ratings append to `reviews_path` (default
   `~/.hermes/plugin-data/pixel-hq/reviews.jsonl`, created when missing) with UTC time, `source: "ui"` and
   `operator_name` as reviewer. The `pixelhq_review` tool appends submitted reviews with `source: "tool"`
@@ -455,7 +465,9 @@ sent”. The footer reports signed raw Kanban/review XP and source warnings.
   `.md` file per version named with the time and the full request id, mode 0600, the newest 10 per bot kept, older
   ones deleted; `soul-history/` and the directories below it must be real directories, while `plugin-data/` and
   `plugin-data/pixel-hq/` may be links; the key is derived by
-  the backend from the connection and bot id, never from a path in a request). This is the only new
+  the backend from the connection and bot id, never from a path in a request; under `local` only profiles of this
+  installation get a directory, and at most 16 Desktop connections with 64 bots each are kept, so requests cannot
+  grow the store without limit; a request body over 512 KiB is refused while it arrives). This is the only new
   write path of the plugin. It never writes the SOUL file directly.
 - **Update check**: the plugin list is read through Hermes' `plugins.manage` (`list`) to find out whether
   Pixel HQ itself has an update — at page load and then at most every 6 hours (every outcome, an error included,
@@ -472,7 +484,10 @@ sent”. The footer reports signed raw Kanban/review XP and source warnings.
   any kind is sent for them, and the plugin never writes another host's files.
 - No telemetry, self-update or credentials. Untrusted card/session titles, tool arguments and review
   references are clipped and escaped before rendering. The UI runs in a scripts-only sandboxed iframe;
-  page-local drafts and dismissals are not browser storage.
+  page-local drafts and dismissals are not browser storage. As a second layer the page carries its own
+  Content-Security-Policy: only its one inline script (named by its SHA-256 hash) may run, no inline event handler
+  or `eval`, and it loads nothing from anywhere (fonts are embedded). The routes that write (`/blocker/action`,
+  `/review`, `/roster`, `/soul-history`) accept `application/json` bodies only.
 
 ## Updating
 

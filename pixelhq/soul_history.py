@@ -3,6 +3,9 @@
 This is the plugin's only new write path. A request names a bot and a source (``local`` or a connection id),
 never a path: both are validated against a fixed pattern and mapped to
 ``<root>/plugin-data/pixel-hq/soul-history/<source>/<bot>/<UTC yyyymmddThhmmssZ>-<rid>.md`` (full request id, R4-D1).
+
+The store cannot be grown at will by requests: under ``local`` only profiles of this installation get a
+directory, and the number of other sources and of bots below each of them is capped.
 """
 from __future__ import annotations
 
@@ -25,6 +28,9 @@ FILE_RE = re.compile(r"(\d{8}T\d{6}Z)-([a-z0-9]{8,32})\.md")
 UNSAFE_RE = re.compile(r"[\x00-\x08\x0b-\x1f]")        # NUL and the other C0 controls except \t and \n
 MAX_BYTES = 64 * 1024
 KEEP = 10
+LOCAL = "local"
+MAX_SOURCES = 16                                          # Desktop connections next to ``local``
+MAX_BOTS = 64                                             # bot directories below one such connection
 FIRST_LINE = 80
 _LOCK = threading.Lock()                                  # one writer per process; retries and races stay ordered
 
@@ -88,13 +94,27 @@ def _directory(path: Path, create: bool) -> bool:
     return True
 
 
+def _room(parent: Path, name: str, most: int, what: str) -> None:
+    """Refuse a new directory ``name`` once ``parent`` holds ``most`` others; ``local`` is never counted or refused."""
+    if name == LOCAL or os.path.lexists(parent / name):
+        return
+    with os.scandir(parent) as entries:
+        held = sum(1 for entry in entries if entry.name != LOCAL and entry.is_dir(follow_symlinks=False))
+    if held >= most:
+        raise HistoryError(f"The SOUL history store already holds {most} {what}; remove unused ones first.", 409)
+
+
 def _store(cfg: dict, source: str, bot: str, create: bool):
     """``soul-history/<source>/<bot>`` with every level checked; None when it does not exist (read paths)."""
     root = _history_root(cfg)
     if create:
         root.parent.mkdir(parents=True, exist_ok=True)
     path = root
-    for part in (None, source, bot):
+    for level, part in enumerate((None, source, bot)):
+        if create and level == 1:
+            _room(path, source, MAX_SOURCES, "sources")
+        elif create and level == 2 and source != LOCAL:
+            _room(path, bot, MAX_BOTS, "bots of this source")
         path = path if part is None else path / part
         if not _directory(path, create):
             return None
@@ -186,9 +206,15 @@ def _request(body) -> tuple:
     return source, bot, clean_text(body.get("text")), rid
 
 
-def save(body, cfg: dict, now: datetime | None = None) -> dict:
-    """Store the previous SOUL once per ``rid``; validation happens before any disk access."""
+def save(body, cfg: dict, now: datetime | None = None, *, known=None) -> dict:
+    """Store the previous SOUL once per ``rid``; validation happens before any disk access.
+
+    ``known`` (a callable returning lower-case bot ids) names the profiles of this installation: a ``local``
+    save for any other bot is refused. Bots of a Desktop connection cannot be checked here; their number is capped.
+    """
     source, bot, payload, rid = _request(body)
+    if known is not None and source == LOCAL and bot not in known():
+        raise HistoryError("bot: not a profile of this installation.", 404)
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
 
     def write() -> dict:

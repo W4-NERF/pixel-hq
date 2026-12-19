@@ -246,7 +246,8 @@ async function film() {
 
 (async () => {
   const b = await chromium.launch();
-  page = await b.newPage({ viewport: { width: F.W, height: F.H }, deviceScaleFactor: 1 });
+  // The page's own Content-Security-Policy admits only its one inline script; the film adds stage.js on top.
+  page = await b.newPage({ viewport: { width: F.W, height: F.H }, deviceScaleFactor: 1, bypassCSP: true });
   page.on('pageerror', (e) => console.error('pageerror', e.message));
   const html = fs.readFileSync(PAGE, 'utf8');
   if (!/"demo":\s*true/.test(html)) throw new Error('refusing: page does not carry demo data (render.py --demo)');
